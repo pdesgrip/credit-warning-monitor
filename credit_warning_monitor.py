@@ -67,6 +67,12 @@ SLOOS_RISE_QTRS = 2          # consecutive quarterly increases = momentum flag
 ISS_AMBER_RATIO = 0.70       # 3m run-rate < 70% of 12m average
 ISS_RED_RATIO = 0.50
 ISS_MIN_HISTORY_MONTHS = 15
+# Year-on-year check: last 2 months vs the same 2 months a year earlier.
+# Catches a slump that one big month inside the 3m window would hide,
+# and compares like-for-like seasonally (no summer/December distortion).
+ISS_YOY_MONTHS = 2
+ISS_YOY_AMBER = -0.30         # down 30% or more y/y
+ISS_YOY_RED = -0.50
 
 # HY spread context: "spreads still look fine" = below this percentile of last 3y
 SPREAD_BENIGN_PCTL = 0.50
@@ -263,10 +269,28 @@ def eval_hy(issuance, spread: pd.Series) -> dict:
     # drop the current partial month if we're mid-month
     if issuance.index[-1].month == date.today().month and issuance.index[-1].year == date.today().year:
         issuance = issuance.iloc[:-1]
+    rank = {"GREEN": 0, "AMBER": 1, "RED": 2}
     run3 = issuance.tail(3).mean()
     avg12 = issuance.tail(15).head(12).mean()   # the 12 months before the last 3
     ratio = float(run3 / avg12) if avg12 else float("nan")
-    st = "RED" if ratio < ISS_RED_RATIO else "AMBER" if ratio < ISS_AMBER_RATIO else "GREEN"
+    st_ratio = "RED" if ratio < ISS_RED_RATIO else "AMBER" if ratio < ISS_AMBER_RATIO else "GREEN"
+
+    # last N months vs the same N months a year earlier
+    recent = issuance.tail(ISS_YOY_MONTHS)
+    ly = issuance.reindex([d - pd.DateOffset(years=1) for d in recent.index])
+    yoy_recent = None
+    st_yoy = "GREEN"
+    if ly.notna().all() and ly.sum() > 0:
+        yoy_recent = float(recent.sum() / ly.sum() - 1)
+        st_yoy = "RED" if yoy_recent <= ISS_YOY_RED else "AMBER" if yoy_recent <= ISS_YOY_AMBER else "GREEN"
+
+    st = max(st_ratio, st_yoy, key=rank.get)
+    reasons = []
+    if st_ratio != "GREEN":
+        reasons.append(f"3m run-rate {ratio:.2f}x the prior 12m")
+    if st_yoy != "GREEN":
+        reasons.append(f"last {ISS_YOY_MONTHS}m {yoy_recent:+.0%} y/y")
+    reason = "; ".join(reasons) if reasons else "run-rate and y/y both normal"
     # the specific "quiet shutdown" pattern: issuance collapsing while spreads still benign
     quiet_shutdown = st != "GREEN" and out["spread"]["benign"]
     yoy = None
@@ -283,7 +307,10 @@ def eval_hy(issuance, spread: pd.Series) -> dict:
         "last_3m_avg_bn": round(float(run3), 1),
         "prior_12m_avg_bn": round(float(avg12), 1),
         "ratio": round(ratio, 2),
+        "recent_yoy": round(yoy_recent, 3) if yoy_recent is not None else None,
+        "recent_yoy_months": ISS_YOY_MONTHS,
         "status": st,
+        "reason": reason,
         "quiet_shutdown_flag": quiet_shutdown,
     }
     out["overall"] = st
@@ -476,6 +503,8 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
         extra = ""
         if iss.get("same_month_ly_bn") is not None:
             extra += f" &middot; same month LY ${iss['same_month_ly_bn']:.1f}bn"
+        if iss.get("recent_yoy") is not None:
+            extra += f" &middot; last {iss['recent_yoy_months']}m {iss['recent_yoy']:+.0%} y/y"
         if iss.get("ytd_yoy") is not None:
             extra += f" &middot; YTD {iss['ytd_yoy']:+.1%} y/y"
         qs = '<div class="flag">QUIET SHUTDOWN: issuance drying up while spreads look benign</div>' if iss["quiet_shutdown_flag"] else ""
@@ -484,7 +513,8 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
             f'<span class="sub">as of {iss["as_of"]}</span></div>'
             f'<div class="num">{iss["ratio"]:.2f}&times;<span class="sub">${iss["last_3m_avg_bn"]:.1f}bn vs ${iss["prior_12m_avg_bn"]:.1f}bn</span></div>'
             f'<div class="spark">{_svg_bars(issuance.tail(28)) if issuance is not None else ""}</div></div>'
-            f'<div class="note">Last month ${iss["last_month_bn"]:.1f}bn{extra}. Red bars = last 3 months; dashed = prior-12m average.</div>{qs}')
+            f'<div class="note">Last month ${iss["last_month_bn"]:.1f}bn{extra}. Red bars = last 3 months; dashed = prior-12m average.</div>'
+            f'<div class="note">{_COL_NAME[iss["status"]]} because: {H.escape(iss["reason"])}</div>{qs}')
     sp_html = (
         f'<div class="row"><div class="k">{lamp("GREEN" if sp["benign"] else "AMBER")}HY OAS'
         f'<span class="sub">{sp["as_of"]}</span></div>'
@@ -558,7 +588,7 @@ footer{{margin-top:22px;font-size:11px;color:var(--mute);font-family:var(--mono)
 <p class="lead">Fed SLOOS, net % of banks tightening. Amber &ge; {SLOOS_AMBER}, red &ge; {SLOOS_RED}. Leads HY spreads by quarters.</p>
 {''.join(sl_rows)}</div>
 <div class="card"><h2>{lamp(hy["overall"])}High-yield primary market</h2>
-<p class="lead">Issuance dries up before spreads widen. Amber &lt; {ISS_AMBER_RATIO:.0%}, red &lt; {ISS_RED_RATIO:.0%} of the prior-12m run rate.</p>
+<p class="lead">Issuance dries up before spreads widen. Amber if the 3m run-rate is &lt; {ISS_AMBER_RATIO:.0%} of the prior 12m or the last {ISS_YOY_MONTHS} months are down &ge; {-ISS_YOY_AMBER:.0%} y/y; red at &lt; {ISS_RED_RATIO:.0%} or &le; {ISS_YOY_RED:.0%} y/y.</p>
 {iss_html}{sp_html}</div>
 <div class="card"><h2>{lamp(market["overall"])}Credit cross-checks</h2>
 <p class="lead">CCC cracks first: amber if OAS &ge; {CCC_LEVEL_AMBER:.0f}% or top decile of 3y, or on fast widening; red on fast widening only. HYG/LQD separates credit from rates weakness (caps at amber).</p>
@@ -619,6 +649,9 @@ def main():
     else:
         i = hy["issuance"]
         print(f"   issuance last 3m avg ${i['last_3m_avg_bn']:.1f}bn vs prior 12m avg ${i['prior_12m_avg_bn']:.1f}bn  ratio {i['ratio']:.2f}  [{i['status']}]  as of {i['as_of']}")
+        if i.get("recent_yoy") is not None:
+            print(f"   last {i['recent_yoy_months']}m vs same months last year: {i['recent_yoy']:+.0%}")
+        print(f"      reason: {i['reason']}")
         extra = f"   last month ${i['last_month_bn']:.1f}bn"
         if i.get("same_month_ly_bn") is not None:
             extra += f" (same month last year ${i['same_month_ly_bn']:.1f}bn)"

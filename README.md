@@ -23,7 +23,7 @@ Most dashboards only track spreads, which is step 3 at index level. This tool wa
 | Leg | Signal | Source | Frequency | AMBER / RED rule |
 |---|---|---|---|---|
 | **Lending standards** | Net % of banks tightening: C&I (large/mid and small firms) and credit cards | FRED (`DRTSCILM`, `DRTSCIS`, `DRTSCLCC`) | Quarterly | ≥ 20% / ≥ 40%; momentum upgrade on a fast rise from a low base |
-| **HY primary market** | 3-month HY issuance run-rate vs prior 12-month average | SIFMA US Corporate Bond Statistics | Monthly | < 70% / < 50% of run-rate; **"quiet shutdown" flag** if issuance collapses while spreads still look benign |
+| **HY primary market** | 3-month HY issuance run-rate vs prior 12-month average, and the last 2 months vs the same 2 months a year earlier | SIFMA US Corporate Bond Statistics | Monthly | < 70% / < 50% of run-rate, or down ≥ 30% / ≥ 50% year on year; **"quiet shutdown" flag** if issuance collapses while spreads still look benign |
 | | HY option-adjusted spread, 3-year percentile | FRED (`BAMLH0A0HYM2`) | Daily | Context for the issuance leg |
 | **Cross-checks** | CCC & lower OAS: level, 1-month change, and decompression vs headline HY | FRED (`BAMLH0A3HYC`) | Daily | AMBER if OAS ≥ 10% (distressed) or top decile of 3y, or +75bp / +50bp gap in 1m; RED at +150bp / +100bp gap. The card states which rule set the colour |
 | | HYG/LQD ratio: credit vs rates attribution | Stooq, Yahoo fallback | Daily | ≤ −1.5% in 1 month → AMBER (capped, because it is noisy on its own) |
@@ -35,6 +35,7 @@ The **composite** is the worst of the three legs. Every threshold is a named con
 These are the problems that took the most work:
 
 - **Parsing a messy institutional workbook.** SIFMA's issuance sheet mixes annual totals, YTD rows, quarterly rows (`2Q26`) and monthly datetimes in a single column. A naive date coercion turned integer years into dates and produced a **false RED** (an apparent 50% issuance collapse). The parser now classifies each row type explicitly. It also fills in older months from the quarterly totals, so the 12-month baseline still has data even though SIFMA only publishes ~13 months of monthly figures.
+- **One big month can hide a slump.** In late 2026 a record September (~$61bn) kept the 3-month run-rate looking normal while October and November high-yield issuance fell ~35–40% year on year. A second test, the last two months against the same two months a year earlier, catches this, and it compares like with like across seasons, so summer or December lulls don't trigger it.
 - **Data revisions are part of the signal.** SIFMA's latest one or two months print soft and are revised up as the underlying data settles. In one release a sharp July–August slump was revised up by about 50%. The latest month is best read with caution.
 - **Separating rates from credit.** When HYG falls, the HYG/LQD ratio shows whether high yield is underperforming investment grade (credit risk being repriced) or falling in line with it (duration). The dashboard labels the driver automatically.
 - **Mixed data frequencies on one page.** Quarterly, monthly and daily series sit side by side. Each card shows its own as-of date, and chart axes switch between year labels and month labels depending on the time span. Without that, a 12-year quarterly chart can be misread as days within one month.

@@ -162,3 +162,26 @@ def test_calm_ccc_stays_green(monkeypatch):
     monkeypatch.setattr(m, "stooq", lambda sym: flat)
     out = m.eval_market(hy)
     assert out["ccc"]["status"] == "GREEN"
+
+
+def _monthly(values, end="2026-11-01"):
+    return pd.Series(values, index=pd.date_range(end=end, periods=len(values), freq="MS"), dtype=float)
+
+
+def test_one_big_month_cannot_hide_a_yoy_slump():
+    # Nov 2026 shape: steady ~30/month, a Sep spike of 61, then Oct 12.6 / Nov 18
+    # against Oct 19.2 / Nov 30 a year earlier. 3m ratio ~1.0, but y/y is -38%.
+    vals = [30.0] * 11 + [19.2, 30.0] + [30.0] * 8 + [61.1, 12.6, 18.0]
+    spread = daily(np.full(800, 3.5))
+    out = m.eval_hy(_monthly(vals), spread)
+    iss = out["issuance"]
+    assert iss["ratio"] >= 0.9                           # run-rate alone says fine
+    assert iss["recent_yoy"] == pytest.approx(30.6 / 49.2 - 1, abs=0.01)
+    assert iss["status"] == "AMBER"
+    assert "y/y" in iss["reason"]
+
+
+def test_healthy_issuance_stays_green():
+    out = m.eval_hy(_monthly([30.0] * 24), daily(np.full(800, 3.5)))
+    assert out["issuance"]["status"] == "GREEN"
+    assert out["issuance"]["recent_yoy"] == pytest.approx(0.0)
