@@ -178,10 +178,44 @@ def test_one_big_month_cannot_hide_a_yoy_slump():
     assert iss["ratio"] >= 0.9                           # run-rate alone says fine
     assert iss["recent_yoy"] == pytest.approx(30.6 / 49.2 - 1, abs=0.01)
     assert iss["status"] == "AMBER"
-    assert "y/y" in iss["reason"]
+    assert "year earlier" in iss["reason"]
 
 
 def test_healthy_issuance_stays_green():
     out = m.eval_hy(_monthly([30.0] * 24), daily(np.full(800, 3.5)))
     assert out["issuance"]["status"] == "GREEN"
     assert out["issuance"]["recent_yoy"] == pytest.approx(0.0)
+
+
+def test_missing_sifma_file_is_reported_not_called_short_history(monkeypatch, tmp_path):
+    q = pd.date_range("2014-01-01", periods=52, freq="QS")
+    sloos = pd.Series(np.full(52, 2.0), index=q)
+    def fake_fred(sid):
+        return sloos if sid.startswith("DRT") else daily(np.full(800, 3.5))
+    monkeypatch.setattr(m, "fred", fake_fred)
+    monkeypatch.setattr(m, "stooq", lambda sym: daily(np.full(300, 80.0)))
+    out_html = tmp_path / "report.html"
+    missing = tmp_path / "US-Corporate-Bonds-Statistics-SIFMA.xlsx"
+    monkeypatch.setattr(sys, "argv", ["x", "--sifma-file", str(missing), "--html", str(out_html)])
+    m.main()
+    page = out_html.read_text(encoding="utf-8")
+    assert "issuance data not loaded: file not found" in page   # the card itself
+    assert "download it from SIFMA" in page
+    assert "SIFMA file not found" in page                       # the footer
+    assert "free variable" not in page
+    assert "insufficient issuance history" not in page
+
+
+def test_page_has_no_shorthand(monkeypatch, tmp_path, sifma_workbook):
+    q = pd.date_range("2014-01-01", periods=52, freq="QS")
+    def fake_fred(sid):
+        return pd.Series(np.full(52, 2.0), index=q) if sid.startswith("DRT") else daily(np.full(800, 3.5))
+    monkeypatch.setattr(m, "fred", fake_fred)
+    monkeypatch.setattr(m, "stooq", lambda sym: daily(np.full(300, 80.0)))
+    out_html = tmp_path / "report.html"
+    monkeypatch.setattr(sys, "argv", ["x", "--sifma-file", str(sifma_workbook), "--html", str(out_html)])
+    m.main()
+    text = re.sub(r"<style.*?</style>|<svg.*?</svg>|<[^>]+>", " ", out_html.read_text(encoding="utf-8"), flags=re.S)
+    for bad in (" LY", "pctl", " 1m ", " 3m ", "12m", "y/y", "prev "):
+        assert bad not in text, f"shorthand {bad!r} on the page"
+    assert "Glossary" in text

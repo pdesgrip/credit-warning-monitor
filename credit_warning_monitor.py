@@ -27,6 +27,7 @@ prices, and a SIFMA workbook downloaded by hand (their download is form-gated).
 import argparse
 import io
 import json
+import os
 import sys
 from datetime import date, datetime
 
@@ -245,7 +246,7 @@ def eval_sloos() -> dict:
     return out
 
 
-def eval_hy(issuance, spread: pd.Series) -> dict:
+def eval_hy(issuance, spread: pd.Series, load_error: str | None = None) -> dict:
     out = {}
     ytd = {}
     if isinstance(issuance, dict):
@@ -263,7 +264,7 @@ def eval_hy(issuance, spread: pd.Series) -> dict:
     }
     # --- issuance ---
     if issuance is None or len(issuance) < ISS_MIN_HISTORY_MONTHS:
-        out["issuance"] = {"error": "insufficient issuance history"}
+        out["issuance"] = {"error": load_error or "insufficient issuance history"}
         out["overall"] = "UNKNOWN"
         return out
     # drop the current partial month if we're mid-month
@@ -287,10 +288,10 @@ def eval_hy(issuance, spread: pd.Series) -> dict:
     st = max(st_ratio, st_yoy, key=rank.get)
     reasons = []
     if st_ratio != "GREEN":
-        reasons.append(f"3m run-rate {ratio:.2f}x the prior 12m")
+        reasons.append(f"last 3 months running at {ratio:.2f}x the prior 12-month average")
     if st_yoy != "GREEN":
-        reasons.append(f"last {ISS_YOY_MONTHS}m {yoy_recent:+.0%} y/y")
-    reason = "; ".join(reasons) if reasons else "run-rate and y/y both normal"
+        reasons.append(f"last {ISS_YOY_MONTHS} months {yoy_recent:+.0%} vs a year earlier")
+    reason = "; ".join(reasons) if reasons else "3-month pace and year-on-year comparison both normal"
     # the specific "quiet shutdown" pattern: issuance collapsing while spreads still benign
     quiet_shutdown = st != "GREEN" and out["spread"]["benign"]
     yoy = None
@@ -338,10 +339,10 @@ def eval_market(spread: pd.Series) -> dict:
         st = "GREEN"
         if level >= CCC_LEVEL_AMBER or pctl >= CCC_PCTL_AMBER:
             st = "AMBER"
-            reasons.append(f"level {level:.1f}% ({pctl:.0%} pctl 3y)")
+            reasons.append(f"level {level:.1f}%, {pctl:.0%} percentile of its 3-year range")
         if chg >= CCC_AMBER_BP or dchg >= DIFF_AMBER_BP:
             st = "AMBER"
-            reasons.append(f"momentum: 1m {chg:+.0f}bp, gap vs HY {dchg:+.0f}bp")
+            reasons.append(f"widening fast: {chg:+.0f}bp in a month, gap to HY {dchg:+.0f}bp")
         if chg >= CCC_RED_BP or dchg >= DIFF_RED_BP:
             st = "RED"
         out["ccc"] = {
@@ -469,7 +470,9 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
     import os, html as H
     today = date.today().isoformat()
     sif_note = ""
-    if sifma_file and os.path.exists(sifma_file):
+    if sifma_file and not os.path.exists(sifma_file):
+        sif_note = f"<b>SIFMA file not found: {H.escape(sifma_file)}</b>"
+    elif sifma_file and os.path.exists(sifma_file):
         age = (date.today() - date.fromtimestamp(os.path.getmtime(sifma_file))).days
         sif_note = f"SIFMA file dated {date.fromtimestamp(os.path.getmtime(sifma_file)).isoformat()} ({age} days old)"
         if age > 40:
@@ -489,7 +492,7 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
         sl_rows.append(
             f'<div class="row"><div class="k">{lamp(d["status"])}{H.escape(name)}'
             f'<span class="sub">{d["as_of"]}</span></div>'
-            f'<div class="num">{d["net_pct_tightening"]:+.1f}%<span class="sub">prev {d["prev_quarter"]:+.1f}% {trend}</span></div>'
+            f'<div class="num">{d["net_pct_tightening"]:+.1f}%<span class="sub">previous quarter {d["prev_quarter"]:+.1f}% {trend}</span></div>'
             f'<div class="spark">{spark}</div></div>')
 
     # HY cards
@@ -502,23 +505,23 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
     else:
         extra = ""
         if iss.get("same_month_ly_bn") is not None:
-            extra += f" &middot; same month LY ${iss['same_month_ly_bn']:.1f}bn"
+            extra += f" &middot; same month last year ${iss['same_month_ly_bn']:.1f}bn"
         if iss.get("recent_yoy") is not None:
-            extra += f" &middot; last {iss['recent_yoy_months']}m {iss['recent_yoy']:+.0%} y/y"
+            extra += f" &middot; last {iss['recent_yoy_months']} months {iss['recent_yoy']:+.0%} vs a year earlier"
         if iss.get("ytd_yoy") is not None:
-            extra += f" &middot; YTD {iss['ytd_yoy']:+.1%} y/y"
+            extra += f" &middot; year to date {iss['ytd_yoy']:+.1%} vs last year"
         qs = '<div class="flag">QUIET SHUTDOWN: issuance drying up while spreads look benign</div>' if iss["quiet_shutdown_flag"] else ""
         iss_html = (
-            f'<div class="row"><div class="k">{lamp(iss["status"])}HY issuance, 3m vs prior 12m'
+            f'<div class="row"><div class="k">{lamp(iss["status"])}HY issuance pace'
             f'<span class="sub">as of {iss["as_of"]}</span></div>'
-            f'<div class="num">{iss["ratio"]:.2f}&times;<span class="sub">${iss["last_3m_avg_bn"]:.1f}bn vs ${iss["prior_12m_avg_bn"]:.1f}bn</span></div>'
+            f'<div class="num">{iss["ratio"]:.2f}&times;<span class="sub">last 3 months ${iss["last_3m_avg_bn"]:.1f}bn/month vs prior 12 months ${iss["prior_12m_avg_bn"]:.1f}bn</span></div>'
             f'<div class="spark">{_svg_bars(issuance.tail(28)) if issuance is not None else ""}</div></div>'
-            f'<div class="note">Last month ${iss["last_month_bn"]:.1f}bn{extra}. Red bars = last 3 months; dashed = prior-12m average.</div>'
+            f'<div class="note">Last month ${iss["last_month_bn"]:.1f}bn{extra}. Red bars = last 3 months; dashed line = average of the 12 months before.</div>'
             f'<div class="note">{_COL_NAME[iss["status"]]} because: {H.escape(iss["reason"])}</div>{qs}')
     sp_html = (
         f'<div class="row"><div class="k">{lamp("GREEN" if sp["benign"] else "AMBER")}HY OAS'
         f'<span class="sub">{sp["as_of"]}</span></div>'
-        f'<div class="num">{sp["oas_pct"]:.2f}%<span class="sub">{sp["pctl_3y"]:.0%} pctl of 3y &middot; 1m {sp["chg_1m_bp"]:+.0f}bp</span></div>'
+        f'<div class="num">{sp["oas_pct"]:.2f}%<span class="sub">{sp["pctl_3y"]:.0%} percentile of 3 years &middot; {sp["chg_1m_bp"]:+.0f}bp in a month</span></div>'
         f'<div class="spark">{sp_spark}</div></div>')
 
     ccc = market.get("ccc", {})
@@ -530,7 +533,7 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
         ccc_html = (
             f'<div class="row"><div class="k">{lamp(ccc["status"])}CCC &amp; lower OAS'
             f'<span class="sub">{ccc["as_of"]}</span></div>'
-            f'<div class="num">{ccc["oas_pct"]:.2f}%<span class="sub">{ccc["pctl_3y"]:.0%} pctl 3y &middot; 1m {ccc["chg_1m_bp"]:+.0f}bp &middot; CCC&minus;HY gap {ccc["diff_vs_hy_pct"]:.2f}% (1m {ccc["diff_chg_1m_bp"]:+.0f}bp)</span></div>'
+            f'<div class="num">{ccc["oas_pct"]:.2f}%<span class="sub">{ccc["pctl_3y"]:.0%} percentile of 3 years &middot; {ccc["chg_1m_bp"]:+.0f}bp in a month &middot; gap to HY {ccc["diff_vs_hy_pct"]:.2f}% ({ccc["diff_chg_1m_bp"]:+.0f}bp in a month)</span></div>'
             f'<div class="spark">{_svg_line(cser, color="#1F3A5F")}</div></div>'
             f'<div class="note">{_COL_NAME[ccc["status"]]} because: {H.escape(ccc["reason"])}</div>')
     rt = market.get("ratio", {})
@@ -542,7 +545,7 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
         ratio_html = (
             f'<div class="row"><div class="k">{lamp(rt["status"])}HYG / LQD ratio'
             f'<span class="sub">{rt["as_of"]}</span></div>'
-            f'<div class="num">{rt["chg_1m"]:+.1%}<span class="sub">1m &middot; HYG itself {rt["hyg_chg_1m"]:+.1%}</span></div>'
+            f'<div class="num">{rt["chg_1m"]:+.1%}<span class="sub">over a month &middot; HYG itself {rt["hyg_chg_1m"]:+.1%}</span></div>'
             f'<div class="spark">{_svg_line(rser, color="#1F3A5F")}</div></div>{drv}')
     both = sloos["overall"] != "GREEN" and hy["overall"] not in ("GREEN", "UNKNOWN")
     verdict = {
@@ -579,21 +582,38 @@ h1{{font-size:15px;letter-spacing:.12em;text-transform:uppercase;font-weight:600
 .note{{font-size:12px;color:var(--mute);padding:0 0 10px}}
 .flag{{background:#FBEAE8;color:#7A1F18;border-left:4px solid #B3352C;padding:8px 10px;font-size:13px;font-weight:600;margin-bottom:10px;border-radius:4px}}
 .err{{color:#B3352C;font-family:var(--mono);font-size:12px}}
+.gloss{{margin-top:22px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 18px;font-size:13px}}
+.gloss summary{{cursor:pointer;font-weight:600;letter-spacing:.08em;text-transform:uppercase;font-size:12px}}
+.gloss dl{{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:12px 0 4px}}
+.gloss dt{{font-family:var(--mono);font-weight:600}}
+.gloss dd{{margin:0;color:var(--mute)}}
+@media(max-width:560px){{.gloss dl{{grid-template-columns:1fr}}.gloss dd{{margin-bottom:6px}}}}
 footer{{margin-top:22px;font-size:11px;color:var(--mute);font-family:var(--mono)}}
 </style></head><body><div class="wrap">
 <header><h1>Credit warning monitor</h1><div class="when">generated {today}</div></header>
 <div class="banner"><div class="big">{composite}</div><div class="txt">{verdict}</div></div>
 <div class="grid">
 <div class="card"><h2>{lamp(sloos["overall"])}Bank lending standards</h2>
-<p class="lead">Fed SLOOS, net % of banks tightening. Amber &ge; {SLOOS_AMBER}, red &ge; {SLOOS_RED}. Leads HY spreads by quarters.</p>
+<p class="lead">Fed survey (SLOOS): net % of banks tightening lending standards. Amber &ge; {SLOOS_AMBER}%, red &ge; {SLOOS_RED}%. Tends to lead high-yield spreads by quarters.</p>
 {''.join(sl_rows)}</div>
 <div class="card"><h2>{lamp(hy["overall"])}High-yield primary market</h2>
-<p class="lead">Issuance dries up before spreads widen. Amber if the 3m run-rate is &lt; {ISS_AMBER_RATIO:.0%} of the prior 12m or the last {ISS_YOY_MONTHS} months are down &ge; {-ISS_YOY_AMBER:.0%} y/y; red at &lt; {ISS_RED_RATIO:.0%} or &le; {ISS_YOY_RED:.0%} y/y.</p>
+<p class="lead">Issuance dries up before spreads widen. Amber if the last 3 months run below {ISS_AMBER_RATIO:.0%} of the prior 12-month average, or the last {ISS_YOY_MONTHS} months are down {-ISS_YOY_AMBER:.0%}+ on a year earlier; red below {ISS_RED_RATIO:.0%} or down {-ISS_YOY_RED:.0%}+.</p>
 {iss_html}{sp_html}</div>
 <div class="card"><h2>{lamp(market["overall"])}Credit cross-checks</h2>
-<p class="lead">CCC cracks first: amber if OAS &ge; {CCC_LEVEL_AMBER:.0f}% or top decile of 3y, or on fast widening; red on fast widening only. HYG/LQD separates credit from rates weakness (caps at amber).</p>
+<p class="lead">The weakest (CCC) borrowers crack first: amber if their spread is above {CCC_LEVEL_AMBER:.0f}% or in the top 10% of its 3-year range, or widening fast; red only when widening fast. HYG/LQD separates credit from rates weakness (caps at amber).</p>
 {ccc_html}{ratio_html}</div>
 </div>
+<details class="gloss"><summary>Glossary</summary><dl>
+<dt>HY</dt><dd>High yield: bonds rated below investment grade ("junk").</dd>
+<dt>CCC</dt><dd>The lowest common rating tier of high yield; the most fragile borrowers.</dd>
+<dt>OAS / spread</dt><dd>Option-adjusted spread: the extra yield over Treasuries that investors demand for credit risk.</dd>
+<dt>bp</dt><dd>Basis point: 0.01 percentage point (100bp = 1%).</dd>
+<dt>Percentile</dt><dd>Where today's value sits in its own 3-year history (100% = highest in that window).</dd>
+<dt>SLOOS</dt><dd>The Fed's quarterly Senior Loan Officer Opinion Survey on bank lending.</dd>
+<dt>C&amp;I loans</dt><dd>Commercial and industrial loans: bank lending to businesses.</dd>
+<dt>HYG / LQD</dt><dd>The largest high-yield and investment-grade corporate bond ETFs. If HYG falls more than LQD, credit risk is being repriced; if both fall together, it's interest rates.</dd>
+<dt>Issuance</dt><dd>New bonds sold. When high-yield issuance dries up, weaker companies are losing access to funding.</dd>
+</dl></details>
 <footer>Sources: FRED (DRTSCILM, DRTSCIS, DRTSCLCC, BAMLH0A0HYM2, BAMLH0A3HYC) &middot; Stooq (HYG, LQD) &middot; SIFMA US Corporate Bond Statistics. {sif_note}</footer>
 </div></body></html>"""
 
@@ -625,7 +645,11 @@ def main():
     # 2) HY issuance + spreads
     print("2) HIGH-YIELD ISSUANCE + SPREADS")
     issuance = None
+    load_error = None
     try:
+        missing = next((f for f in (args.hy_csv, args.sifma_file) if f and not os.path.exists(f)), None)
+        if missing:
+            raise FileNotFoundError(f"file not found: {missing} -- download it from SIFMA into this folder")
         if args.hy_csv:
             issuance = hy_issuance_from_csv(args.hy_csv)
         elif args.sifma_file:
@@ -633,6 +657,7 @@ def main():
         else:
             issuance = hy_issuance_from_sifma()
     except Exception as e:
+        load_error = f"issuance data not loaded: {e}"
         print(f"   issuance source failed: {e}")
         print("   (download the xls from SIFMA and pass --sifma-file, or --hy-csv with date,volume)")
     try:
@@ -640,7 +665,7 @@ def main():
     except Exception as e:
         print(f"   FRED spread fetch failed: {e}")
         sys.exit(1)
-    hy = eval_hy(issuance, spread)
+    hy = eval_hy(issuance, spread, load_error)
     iss_series = issuance["monthly"] if isinstance(issuance, dict) else issuance
     sp = hy["spread"]
     print(f"   HY OAS {sp['oas_pct']:.2f}%  ({sp['pctl_3y']:.0%} pctl of 3y, 1m chg {sp['chg_1m_bp']:+.0f}bp)  benign={sp['benign']}")
@@ -700,7 +725,7 @@ def main():
             f.write(page)
         print(f"written: {args.html}")
         if args.open:
-            import webbrowser, os
+            import webbrowser
             webbrowser.open("file://" + os.path.abspath(args.html))
 
 
