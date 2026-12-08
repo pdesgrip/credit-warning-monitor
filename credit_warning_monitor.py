@@ -19,9 +19,19 @@ Usage:
     python credit_warning_monitor.py --sifma-file US-Corporate-Bonds-Statistics-SIFMA.xlsx
     python credit_warning_monitor.py --sifma-file X.xlsx --html report.html --open
     python credit_warning_monitor.py --hy-csv my_hy.csv --json latest.json
+    python credit_warning_monitor.py --sifma-file X.xlsx --s3-bucket my-bucket
 
-No API keys needed: FRED's public CSV endpoint, Stooq (Yahoo fallback) for ETF
-prices, and a SIFMA workbook downloaded by hand (their download is form-gated).
+The run has three steps: fetch (all network and file reads), compute (scoring
+only) and report (terminal, HTML, JSON, optional upload to S3).
+
+Settings come from the environment, so the same code runs on a PC and in AWS:
+    FRED_API_KEY       optional. Use the official FRED API instead of the
+                       public CSV endpoint (more reliable from cloud servers).
+    MONITOR_S3_BUCKET  optional. Also upload the report and snapshot there.
+
+No API keys are required: without FRED_API_KEY it uses FRED's public CSV
+endpoint. ETF prices come from Stooq (Yahoo fallback), and the SIFMA workbook
+is downloaded by hand (their download is form-gated).
 """
 
 import argparse
@@ -30,6 +40,7 @@ import json
 import os
 import sys
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -38,6 +49,15 @@ import requests
 # Config: series + thresholds. Tune these; they are starting points, not gospel.
 # ----------------------------------------------------------------------------
 FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+FRED_API = "https://api.stlouisfed.org/fred/series/observations"
+
+# Environment variable names (see the module docstring)
+ENV_FRED_KEY = "FRED_API_KEY"
+ENV_S3_BUCKET = "MONITOR_S3_BUCKET"
+
+# "Today" for the report. AWS Lambda's clock is UTC, so date.today() there
+# would show yesterday's date for the first hour or two after Dutch midnight.
+REPORT_TZ = "Europe/Amsterdam"
 
 SLOOS_SERIES = {
     # net % of banks tightening standards (quarterly, positive = tightening)
@@ -84,13 +104,45 @@ SIFMA_PAGE = "https://www.sifma.org/research/statistics/us-corporate-bonds-stati
 # ----------------------------------------------------------------------------
 # Data fetchers
 # ----------------------------------------------------------------------------
+def today() -> date:
+    """Today's date in the report's time zone, wherever the code runs."""
+    try:
+        return datetime.now(ZoneInfo(REPORT_TZ)).date()
+    except Exception:   # Windows without the tzdata package: fall back to the PC clock
+        return date.today()
+
+
 def fred(sid: str) -> pd.Series:
+    """One FRED series. Uses the official API when FRED_API_KEY is set,
+    otherwise the public CSV endpoint (no key needed)."""
+    key = os.environ.get(ENV_FRED_KEY)
+    return _fred_api(sid, key) if key else _fred_csv(sid)
+
+
+def _fred_csv(sid: str) -> pd.Series:
     r = requests.get(FRED_CSV.format(sid=sid), timeout=30)
     r.raise_for_status()
     df = pd.read_csv(io.StringIO(r.text))
     df.columns = ["date", "value"]
     df["date"] = pd.to_datetime(df["date"])
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    return df.dropna().set_index("date")["value"]
+
+
+def _fred_api(sid: str, key: str) -> pd.Series:
+    """Official FRED API. The key travels in the URL, and requests puts the URL
+    in its error messages. Those messages end up on the report, so errors are
+    re-raised here without the URL to keep the key out of it."""
+    try:
+        r = requests.get(FRED_API, timeout=30, params={
+            "series_id": sid, "api_key": key, "file_type": "json"})
+    except requests.RequestException as e:
+        raise RuntimeError(f"FRED API request failed for {sid}: {type(e).__name__}") from None
+    if r.status_code != 200:
+        raise RuntimeError(f"FRED API returned HTTP {r.status_code} for {sid}")
+    df = pd.DataFrame(r.json().get("observations", []), columns=["date", "value"])
+    df["date"] = pd.to_datetime(df["date"])
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")   # FRED marks gaps as "."
     return df.dropna().set_index("date")["value"]
 
 
@@ -209,6 +261,52 @@ def hy_issuance_from_sifma() -> dict:
     return _parse_sifma_workbook(pd.ExcelFile(io.BytesIO(requests.get(links[0], timeout=60).content)))
 
 
+def _try(fn, *args):
+    """Call fn and hand back the exception instead of raising it, so one failed
+    source shows as an error on its own card without stopping the run."""
+    try:
+        return fn(*args)
+    except Exception as e:
+        return e
+
+
+def fetch_market_data() -> dict:
+    """Every market-data download in one place. The HY spread is the one series
+    nothing works without, so that fetch is allowed to raise."""
+    return {
+        "sloos": {sid: _try(fred, sid) for sid in SLOOS_SERIES},
+        "spread": fred(HY_SPREAD_SERIES),
+        "ccc": _try(fred, CCC_SPREAD_SERIES),
+        "hyg": _try(stooq, "hyg.us"),
+        "lqd": _try(stooq, "lqd.us"),
+    }
+
+
+def load_issuance(hy_csv: str | None, sifma_file: str | None):
+    """Returns (issuance, load_error). A missing or unreadable file is reported
+    on the issuance card, it does not stop the other legs."""
+    try:
+        missing = next((f for f in (hy_csv, sifma_file) if f and not os.path.exists(f)), None)
+        if missing:
+            raise FileNotFoundError(f"file not found: {missing} -- download it from SIFMA into this folder")
+        if hy_csv:
+            return hy_issuance_from_csv(hy_csv), None
+        if sifma_file:
+            return hy_issuance_from_sifma_file(sifma_file), None
+        return hy_issuance_from_sifma(), None
+    except Exception as e:
+        return None, f"issuance data not loaded: {e}"
+
+
+def fetch_all(hy_csv: str | None = None, sifma_file: str | None = None) -> dict:
+    """FETCH step: all network and file reads. Nothing is scored here."""
+    issuance, load_error = load_issuance(hy_csv, sifma_file)
+    data = fetch_market_data()
+    data["issuance"] = issuance
+    data["load_error"] = load_error
+    return data
+
+
 # ----------------------------------------------------------------------------
 # Evaluators
 # ----------------------------------------------------------------------------
@@ -216,14 +314,17 @@ def status(level: float, amber: float, red: float) -> str:
     return "RED" if level >= red else "AMBER" if level >= amber else "GREEN"
 
 
-def eval_sloos() -> dict:
+def eval_sloos(fetched: dict | None = None) -> dict:
+    """fetched maps series id -> Series (or the exception from fetching it).
+    Left out, the series are downloaded here."""
+    if fetched is None:
+        fetched = {sid: _try(fred, sid) for sid in SLOOS_SERIES}
     out = {"indicators": {}, "overall": "GREEN", "_series": {}}
     worst = 0
     for sid, name in SLOOS_SERIES.items():
-        try:
-            s = fred(sid)
-        except Exception as e:  # noqa
-            out["indicators"][name] = {"error": str(e)}
+        s = fetched[sid]
+        if isinstance(s, Exception):
+            out["indicators"][name] = {"error": str(s)}
             continue
         out["_series"][name] = s
         latest, prev = s.iloc[-1], s.iloc[-2]
@@ -268,7 +369,7 @@ def eval_hy(issuance, spread: pd.Series, load_error: str | None = None) -> dict:
         out["overall"] = "UNKNOWN"
         return out
     # drop the current partial month if we're mid-month
-    if issuance.index[-1].month == date.today().month and issuance.index[-1].year == date.today().year:
+    if issuance.index[-1].month == today().month and issuance.index[-1].year == today().year:
         issuance = issuance.iloc[:-1]
     rank = {"GREEN": 0, "AMBER": 1, "RED": 2}
     run3 = issuance.tail(3).mean()
@@ -319,15 +420,19 @@ def eval_hy(issuance, spread: pd.Series, load_error: str | None = None) -> dict:
 
 
 
-def eval_market(spread: pd.Series) -> dict:
+def eval_market(spread: pd.Series, ccc=None, hyg=None, lqd=None) -> dict:
     """Cross-checks: CCC OAS (weakest credits crack first) and HYG/LQD
-    (separates credit-driven from rates-driven ETF weakness)."""
+    (separates credit-driven from rates-driven ETF weakness).
+    ccc / hyg / lqd are pre-fetched Series (or the exception from fetching
+    them). Left out, they are downloaded here."""
     out = {"overall": "GREEN", "_series": {}}
     rank = {"GREEN": 0, "AMBER": 1, "RED": 2}
     worst = 0
     # CCC
     try:
-        ccc = fred(CCC_SPREAD_SERIES)
+        ccc = fred(CCC_SPREAD_SERIES) if ccc is None else ccc
+        if isinstance(ccc, Exception):
+            raise ccc
         out["_series"]["ccc"] = ccc
         c3 = ccc[ccc.index >= ccc.index[-1] - pd.DateOffset(years=3)]
         chg = float(ccc.iloc[-1] - ccc.iloc[-22]) * 100 if len(ccc) > 22 else 0.0
@@ -360,7 +465,11 @@ def eval_market(spread: pd.Series) -> dict:
         out["ccc"] = {"error": str(e)}
     # HYG/LQD
     try:
-        hyg, lqd = stooq("hyg.us"), stooq("lqd.us")
+        hyg = stooq("hyg.us") if hyg is None else hyg
+        lqd = stooq("lqd.us") if lqd is None else lqd
+        for px in (hyg, lqd):
+            if isinstance(px, Exception):
+                raise px
         ratio = (hyg / lqd.reindex(hyg.index).ffill()).dropna()
         ratio = ratio[ratio.index >= ratio.index[-1] - pd.DateOffset(years=1)]
         out["_series"]["ratio"] = ratio
@@ -467,13 +576,13 @@ def _svg_bars(series: pd.Series, w=420, h=102, color="#1F3A5F", hi_color="#B3352
 
 def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.Series,
                 issuance: pd.Series | None, sifma_file: str | None) -> str:
-    import os, html as H
-    today = date.today().isoformat()
+    import html as H
+    day = today()
     sif_note = ""
     if sifma_file and not os.path.exists(sifma_file):
         sif_note = f"<b>SIFMA file not found: {H.escape(sifma_file)}</b>"
     elif sifma_file and os.path.exists(sifma_file):
-        age = (date.today() - date.fromtimestamp(os.path.getmtime(sifma_file))).days
+        age = (day - date.fromtimestamp(os.path.getmtime(sifma_file))).days
         sif_note = f"SIFMA file dated {date.fromtimestamp(os.path.getmtime(sifma_file)).isoformat()} ({age} days old)"
         if age > 40:
             sif_note += " &mdash; <b>likely stale, download the new workbook</b>"
@@ -556,7 +665,7 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
 
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Credit warning monitor &mdash; {today}</title>
+<title>Credit warning monitor &mdash; {day.isoformat()}</title>
 <style>
 :root{{--bg:#EAF0F4;--ink:#14212E;--mute:#5B6B78;--card:#FFFFFF;--line:#CFD9E1;--mono:"Cascadia Mono",Consolas,"SF Mono",Menlo,monospace;--sans:"Segoe UI",system-ui,-apple-system,sans-serif}}
 *{{box-sizing:border-box}}
@@ -590,7 +699,7 @@ h1{{font-size:15px;letter-spacing:.12em;text-transform:uppercase;font-weight:600
 @media(max-width:560px){{.gloss dl{{grid-template-columns:1fr}}.gloss dd{{margin-bottom:6px}}}}
 footer{{margin-top:22px;font-size:11px;color:var(--mute);font-family:var(--mono)}}
 </style></head><body><div class="wrap">
-<header><h1>Credit warning monitor</h1><div class="when">generated {today}</div></header>
+<header><h1>Credit warning monitor</h1><div class="when">generated {day.isoformat()}</div></header>
 <div class="banner"><div class="big">{composite}</div><div class="txt">{verdict}</div></div>
 <div class="grid">
 <div class="card"><h2>{lamp(sloos["overall"])}Bank lending standards</h2>
@@ -618,21 +727,27 @@ footer{{margin-top:22px;font-size:11px;color:var(--mute);font-family:var(--mono)
 </div></body></html>"""
 
 # ----------------------------------------------------------------------------
-# Main
+# Compute
 # ----------------------------------------------------------------------------
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--hy-csv", help="local monthly HY issuance CSV (date,volume)")
-    ap.add_argument("--sifma-file", help="locally downloaded SIFMA corporate-bond statistics xls/xlsx")
-    ap.add_argument("--json", help="write results to this JSON file")
-    ap.add_argument("--html", help="write an HTML report to this file")
-    ap.add_argument("--open", action="store_true", help="open the HTML report in your browser after writing")
-    args = ap.parse_args()
+def compute(data: dict) -> dict:
+    """COMPUTE step: scores the data from fetch_all(). No network or file access."""
+    sloos = eval_sloos(data["sloos"])
+    hy = eval_hy(data["issuance"], data["spread"], data["load_error"])
+    market = eval_market(data["spread"], data["ccc"], data["hyg"], data["lqd"])
+    rank = {"GREEN": 0, "AMBER": 1, "RED": 2, "UNKNOWN": 0}
+    composite = ["GREEN", "AMBER", "RED"][max(rank[sloos["overall"]], rank[hy["overall"]], rank[market["overall"]])]
+    both = rank[sloos["overall"]] >= 1 and rank[hy["overall"]] >= 1
+    return {"date": today().isoformat(), "sloos": sloos, "hy": hy, "market": market,
+            "composite": composite, "both": both}
 
-    print(f"Credit warning monitor  -  {date.today()}\n")
+
+# ----------------------------------------------------------------------------
+# Report: terminal summary, JSON snapshot, S3 upload
+# ----------------------------------------------------------------------------
+def print_summary(res: dict, load_error: str | None = None) -> None:
+    sloos, hy, market = res["sloos"], res["hy"], res["market"]
 
     # 1) Lending standards
-    sloos = eval_sloos()
     print("1) BANK LENDING STANDARDS (SLOOS, net % tightening)")
     for name, d in sloos["indicators"].items():
         if "error" in d:
@@ -644,29 +759,9 @@ def main():
 
     # 2) HY issuance + spreads
     print("2) HIGH-YIELD ISSUANCE + SPREADS")
-    issuance = None
-    load_error = None
-    try:
-        missing = next((f for f in (args.hy_csv, args.sifma_file) if f and not os.path.exists(f)), None)
-        if missing:
-            raise FileNotFoundError(f"file not found: {missing} -- download it from SIFMA into this folder")
-        if args.hy_csv:
-            issuance = hy_issuance_from_csv(args.hy_csv)
-        elif args.sifma_file:
-            issuance = hy_issuance_from_sifma_file(args.sifma_file)
-        else:
-            issuance = hy_issuance_from_sifma()
-    except Exception as e:
-        load_error = f"issuance data not loaded: {e}"
-        print(f"   issuance source failed: {e}")
+    if load_error:
+        print(f"   {load_error}")
         print("   (download the xls from SIFMA and pass --sifma-file, or --hy-csv with date,volume)")
-    try:
-        spread = fred(HY_SPREAD_SERIES)
-    except Exception as e:
-        print(f"   FRED spread fetch failed: {e}")
-        sys.exit(1)
-    hy = eval_hy(issuance, spread, load_error)
-    iss_series = issuance["monthly"] if isinstance(issuance, dict) else issuance
     sp = hy["spread"]
     print(f"   HY OAS {sp['oas_pct']:.2f}%  ({sp['pctl_3y']:.0%} pctl of 3y, 1m chg {sp['chg_1m_bp']:+.0f}bp)  benign={sp['benign']}")
     if "error" in hy["issuance"]:
@@ -689,7 +784,6 @@ def main():
 
     # 3) Cross-checks
     print("3) CREDIT CROSS-CHECKS")
-    market = eval_market(spread)
     c = market.get("ccc", {})
     if "error" in c:
         print(f"   CCC OAS fetch failed: {c['error']}")
@@ -707,26 +801,83 @@ def main():
     print(f"   -> overall: {market['overall']}\n")
 
     # 4) Composite
-    rank = {"GREEN": 0, "AMBER": 1, "RED": 2, "UNKNOWN": 0}
-    composite = ["GREEN", "AMBER", "RED"][max(rank[sloos["overall"]], rank[hy["overall"]], rank[market["overall"]])]
-    both = rank[sloos["overall"]] >= 1 and rank[hy["overall"]] >= 1
-    print(f"COMPOSITE: {composite}" + ("  (both legs flashing -- that's the combination that matters)" if both else ""))
+    print(f"COMPOSITE: {res['composite']}" + ("  (both legs flashing -- that's the combination that matters)" if res["both"] else ""))
 
+
+def snapshot_json(res: dict) -> str:
+    """The day's results as JSON text (the chart series are left out)."""
+    strip = lambda d: {k: v for k, v in d.items() if not k.startswith("_")}
+    return json.dumps({"date": res["date"], "sloos": strip(res["sloos"]), "hy": res["hy"],
+                       "cross_checks": strip(res["market"]), "composite": res["composite"]},
+                      indent=2, default=str)
+
+
+def upload_to_s3(bucket: str, page: str, snapshot: str, day: str) -> list[str]:
+    """Write the report and snapshot to S3: one dated copy of each (the
+    history) plus a 'latest' copy at a fixed address. Returns the keys written."""
+    import boto3   # imported here so a plain local run does not need it installed
+
+    s3 = boto3.client("s3")
+    objects = [
+        (f"reports/{day}.html", page, "text/html; charset=utf-8"),
+        ("reports/latest.html", page, "text/html; charset=utf-8"),
+        (f"processed/snapshots/{day}.json", snapshot, "application/json"),
+        ("processed/snapshots/latest.json", snapshot, "application/json"),
+    ]
+    for key, body, content_type in objects:
+        s3.put_object(Bucket=bucket, Key=key, Body=body.encode("utf-8"), ContentType=content_type)
+    return [key for key, _, _ in objects]
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hy-csv", help="local monthly HY issuance CSV (date,volume)")
+    ap.add_argument("--sifma-file", help="locally downloaded SIFMA corporate-bond statistics xls/xlsx")
+    ap.add_argument("--json", help="write results to this JSON file")
+    ap.add_argument("--html", help="write an HTML report to this file")
+    ap.add_argument("--open", action="store_true", help="open the HTML report in your browser after writing")
+    ap.add_argument("--s3-bucket", default=os.environ.get(ENV_S3_BUCKET),
+                    help=f"also upload the report and JSON snapshot to this S3 bucket (default: ${ENV_S3_BUCKET})")
+    args = ap.parse_args()
+
+    print(f"Credit warning monitor  -  {today()}\n")
+
+    # FETCH
+    try:
+        data = fetch_all(args.hy_csv, args.sifma_file)
+    except Exception as e:
+        print(f"   FRED spread fetch failed: {e}")
+        sys.exit(1)
+
+    # COMPUTE
+    res = compute(data)
+
+    # REPORT
+    print_summary(res, data["load_error"])
+    snapshot = snapshot_json(res)
+    page = None
+    if args.html or args.s3_bucket:
+        issuance = data["issuance"]
+        iss_series = issuance["monthly"] if isinstance(issuance, dict) else issuance
+        page = render_html(res["sloos"], res["hy"], res["market"], res["composite"],
+                           data["spread"], iss_series, args.sifma_file)
     if args.json:
-        sl_json = {k: v for k, v in sloos.items() if not k.startswith("_")}
         with open(args.json, "w") as f:
-            mk_json = {k: v for k, v in market.items() if not k.startswith("_")}
-            json.dump({"date": date.today().isoformat(), "sloos": sl_json, "hy": hy,
-                       "cross_checks": mk_json, "composite": composite}, f, indent=2, default=str)
+            f.write(snapshot)
         print(f"\nwritten: {args.json}")
     if args.html:
-        page = render_html(sloos, hy, market, composite, spread, iss_series, args.sifma_file)
         with open(args.html, "w", encoding="utf-8") as f:
             f.write(page)
         print(f"written: {args.html}")
         if args.open:
             import webbrowser
             webbrowser.open("file://" + os.path.abspath(args.html))
+    if args.s3_bucket:
+        for key in upload_to_s3(args.s3_bucket, page, snapshot, res["date"]):
+            print(f"uploaded: s3://{args.s3_bucket}/{key}")
 
 
 if __name__ == "__main__":

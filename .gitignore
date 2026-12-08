@@ -20,6 +20,9 @@ latest.json
 last_run.log
 *.log
 
+# --- Secrets (API keys never go in the repo) ---
+.env
+
 # --- OS / editor clutter ---
 .DS_Store
 Thumbs.db

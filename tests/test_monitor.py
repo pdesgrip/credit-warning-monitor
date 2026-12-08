@@ -23,6 +23,14 @@ import credit_warning_monitor as m  # noqa: E402
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def no_cloud_settings(monkeypatch):
+    """Tests must never reach AWS or FRED, even when the settings are present
+    in the shell that runs them."""
+    monkeypatch.delenv(m.ENV_FRED_KEY, raising=False)
+    monkeypatch.delenv(m.ENV_S3_BUCKET, raising=False)
+
+
 @pytest.fixture
 def sifma_workbook(tmp_path):
     """Synthetic workbook mimicking SIFMA's 'Issuance' sheet layout:
@@ -219,3 +227,87 @@ def test_page_has_no_shorthand(monkeypatch, tmp_path, sifma_workbook):
     for bad in (" LY", "pctl", " 1m ", " 3m ", "12m", "y/y", "prev "):
         assert bad not in text, f"shorthand {bad!r} on the page"
     assert "Glossary" in text
+
+
+# ---------------------------------------------------------------------------
+# Cloud-readiness: FRED API key, fetch/compute split, S3 upload
+# ---------------------------------------------------------------------------
+class _Resp:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code, self._payload = status_code, payload or {}
+
+    def json(self):
+        return self._payload
+
+
+def test_fred_uses_official_api_when_key_is_set(monkeypatch):
+    seen = {}
+    def fake_get(url, **kw):
+        seen["url"], seen["params"] = url, kw["params"]
+        return _Resp(payload={"observations": [
+            {"date": "2026-11-27", "value": "3.10"},
+            {"date": "2026-11-30", "value": "."},          # FRED's "no value" marker
+            {"date": "2026-12-01", "value": "3.25"}]})
+    monkeypatch.setenv(m.ENV_FRED_KEY, "secret-key")
+    monkeypatch.setattr(m.requests, "get", fake_get)
+    s = m.fred("BAMLH0A0HYM2")
+    assert seen["url"] == m.FRED_API
+    assert seen["params"]["series_id"] == "BAMLH0A0HYM2"
+    assert list(s.values) == [3.10, 3.25]                  # the gap is dropped
+    assert s.index[-1] == pd.Timestamp("2026-12-01")
+
+
+def test_fred_errors_never_contain_the_api_key(monkeypatch):
+    monkeypatch.setenv(m.ENV_FRED_KEY, "secret-key")
+    monkeypatch.setattr(m.requests, "get", lambda url, **kw: _Resp(status_code=400))
+    with pytest.raises(RuntimeError) as bad_status:
+        m.fred("DRTSCILM")
+    def boom(url, **kw):
+        raise m.requests.ConnectionError("failed: /fred/series/observations?api_key=secret-key")
+    monkeypatch.setattr(m.requests, "get", boom)
+    with pytest.raises(RuntimeError) as no_network:
+        m.fred("DRTSCILM")
+    for err in (bad_status, no_network):
+        assert "secret-key" not in str(err.value)
+        assert "DRTSCILM" in str(err.value)
+
+
+def test_compute_scores_fetched_data_without_touching_the_network(monkeypatch):
+    def no_network(*a, **kw):
+        raise AssertionError("compute() must not fetch anything")
+    monkeypatch.setattr(m, "fred", no_network)
+    monkeypatch.setattr(m, "stooq", no_network)
+    q = pd.date_range("2014-01-01", periods=52, freq="QS")
+    data = {
+        "sloos": {sid: pd.Series(np.full(52, 2.0), index=q) for sid in m.SLOOS_SERIES},
+        "spread": daily(np.full(800, 3.5)),
+        "ccc": daily(np.full(800, 9.0)),
+        "hyg": daily(np.full(300, 80.0)),
+        "lqd": RuntimeError("price source down"),       # one failed source...
+        "issuance": _monthly([30.0] * 24),
+        "load_error": None,
+    }
+    res = m.compute(data)
+    assert res["composite"] == "GREEN"
+    assert res["market"]["ratio"] == {"error": "price source down"}   # ...shows on its own card
+    assert res["market"]["ccc"]["status"] == "GREEN"                  # and the rest still score
+    assert '"composite": "GREEN"' in m.snapshot_json(res)
+
+
+def test_s3_upload_writes_dated_and_latest_copies(monkeypatch):
+    puts = []
+    class FakeS3:
+        def put_object(self, **kw):
+            puts.append(kw)
+    class FakeBoto3:
+        @staticmethod
+        def client(name):
+            assert name == "s3"
+            return FakeS3()
+    monkeypatch.setitem(sys.modules, "boto3", FakeBoto3)
+    keys = m.upload_to_s3("my-bucket", "<html>caf\u00e9</html>", "{}", "2026-12-08")
+    assert keys == ["reports/2026-12-08.html", "reports/latest.html",
+                    "processed/snapshots/2026-12-08.json", "processed/snapshots/latest.json"]
+    assert {p["Bucket"] for p in puts} == {"my-bucket"}
+    assert puts[0]["ContentType"].startswith("text/html")
+    assert puts[0]["Body"] == "<html>caf\u00e9</html>".encode("utf-8")
