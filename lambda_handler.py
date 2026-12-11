@@ -3,7 +3,8 @@ lambda_handler.py
 -----------------
 AWS Lambda entry point for the credit warning monitor.
 
-Each run:
+Runs on the weekday schedule, and whenever a workbook is uploaded to
+raw/sifma/ (S3 event notification). Each run:
   1. reads the FRED API key from Systems Manager Parameter Store (once per
      warm container, then cached),
   2. downloads the newest SIFMA workbook from s3://<bucket>/raw/sifma/,
@@ -66,8 +67,17 @@ def download_latest_sifma(bucket: str) -> str | None:
     return path
 
 
+def describe_trigger(event) -> str:
+    """One line for the log saying why this run happened."""
+    records = (event or {}).get("Records") or []
+    if records and records[0].get("eventSource") == "aws:s3":
+        return f"upload of s3://{records[0]['s3']['bucket']['name']}/{records[0]['s3']['object']['key']}"
+    return "schedule or manual run"
+
+
 def handler(event, context):
     bucket = os.environ[m.ENV_S3_BUCKET]
+    print(f"Triggered by: {describe_trigger(event)}")
     load_fred_key()
     print(f"Credit warning monitor  -  {m.today()}  (FRED via {'API key' if os.environ.get(m.ENV_FRED_KEY) else 'public CSV'})\n")
 

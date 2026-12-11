@@ -140,3 +140,11 @@ def test_no_parameter_name_means_keyless_fred(aws, monkeypatch):
     import os
     assert ssm.calls == 0
     assert m.ENV_FRED_KEY not in os.environ
+
+
+def test_log_says_what_triggered_the_run():
+    upload = {"Records": [{"eventSource": "aws:s3",
+                           "s3": {"bucket": {"name": BUCKET},
+                                  "object": {"key": "raw/sifma/US-Corporate-Bonds-Statistics-SIFMA.xlsx"}}}]}
+    assert h.describe_trigger(upload) == f"upload of s3://{BUCKET}/raw/sifma/US-Corporate-Bonds-Statistics-SIFMA.xlsx"
+    assert h.describe_trigger({}) == "schedule or manual run"

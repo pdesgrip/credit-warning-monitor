@@ -39,7 +39,7 @@ import io
 import json
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -99,6 +99,14 @@ ISS_YOY_RED = -0.50
 SPREAD_BENIGN_PCTL = 0.50
 
 SIFMA_PAGE = "https://www.sifma.org/research/statistics/us-corporate-bonds-statistics"
+# SIFMA releases monthly, in the first week. A workbook published more than
+# this many days ago means a newer release has probably been missed.
+SIFMA_STALE_DAYS = 35
+
+# US ETF sessions close at 16:00 New York time. Before this time a price
+# source may already list today's row with a live, unfinished price.
+US_MARKET_TZ = "America/New_York"
+US_CLOSE_SETTLED = time(16, 30)
 
 
 # ----------------------------------------------------------------------------
@@ -158,7 +166,7 @@ def stooq(sym: str) -> pd.Series:
             df = pd.read_csv(io.StringIO(r.text))
             if "Close" in df.columns and len(df) > 50:
                 df["Date"] = pd.to_datetime(df["Date"])
-                return df.set_index("Date")["Close"].astype(float)
+                return drop_unfinished_session(df.set_index("Date")["Close"].astype(float))
         except Exception:
             continue
     # Yahoo fallback
@@ -171,7 +179,23 @@ def stooq(sym: str) -> pd.Series:
     res = r.json()["chart"]["result"][0]
     idx = pd.to_datetime(res["timestamp"], unit="s").normalize()
     close = res["indicators"]["quote"][0]["close"]
-    return pd.Series(close, index=idx, dtype=float).dropna()
+    return drop_unfinished_session(pd.Series(close, index=idx, dtype=float).dropna())
+
+
+def _now_new_york() -> datetime:
+    return datetime.now(ZoneInfo(US_MARKET_TZ))
+
+
+def drop_unfinished_session(prices: pd.Series) -> pd.Series:
+    """Remove today's row while the US session is still open. Price sources
+    list today's price during trading hours, and a mid-session price would
+    let the HYG/LQD check change colour with intraday moves."""
+    if prices.empty:
+        return prices
+    now = _now_new_york()
+    if prices.index[-1].date() == now.date() and now.time() < US_CLOSE_SETTLED:
+        return prices.iloc[:-1]
+    return prices
 
 
 def hy_issuance_from_csv(path: str) -> pd.Series:
@@ -237,7 +261,25 @@ def _parse_sifma_workbook(xls: pd.ExcelFile) -> dict:
             stitched[mth] = v / 3.0
     stitched.update(mo.to_dict())          # real monthly values win
     full = pd.Series(stitched).sort_index()
-    return {"monthly": full, "quarterly": qt, "ytd": ytd, "monthly_raw": mo}
+    return {"monthly": full, "quarterly": qt, "ytd": ytd, "monthly_raw": mo,
+            "published": _sifma_published(xls)}
+
+
+def _sifma_published(xls: pd.ExcelFile) -> date | None:
+    """The release date printed in the workbook itself ('Last Updated:' on the
+    Table of Contents sheet). Unlike the file's date on disk or in S3, this
+    can't be refreshed by re-downloading or re-uploading an old workbook."""
+    if "Table of Contents" not in xls.sheet_names:
+        return None
+    toc = xls.parse("Table of Contents", header=None, nrows=15)
+    for _, row in toc.iterrows():
+        cells = row.tolist()
+        for j, v in enumerate(cells):
+            if isinstance(v, str) and v.strip().lower().startswith("last updated"):
+                for w in cells[j + 1:]:
+                    if isinstance(w, datetime):
+                        return pd.Timestamp(w).date()
+    return None
 
 
 def hy_issuance_from_sifma_file(path: str) -> dict:
@@ -350,8 +392,10 @@ def eval_sloos(fetched: dict | None = None) -> dict:
 def eval_hy(issuance, spread: pd.Series, load_error: str | None = None) -> dict:
     out = {}
     ytd = {}
+    published = None
     if isinstance(issuance, dict):
         ytd = issuance.get("ytd", {})
+        published = issuance.get("published")
         issuance = issuance["monthly"]
     # --- spreads context ---
     sp3y = spread[spread.index >= spread.index[-1] - pd.DateOffset(years=3)]
@@ -414,6 +458,7 @@ def eval_hy(issuance, spread: pd.Series, load_error: str | None = None) -> dict:
         "status": st,
         "reason": reason,
         "quiet_shutdown_flag": quiet_shutdown,
+        "source_published": published.isoformat() if published else None,
     }
     out["overall"] = st
     return out
@@ -579,12 +624,19 @@ def render_html(sloos: dict, hy: dict, market: dict, composite: str, spread: pd.
     import html as H
     day = today()
     sif_note = ""
+    published = hy.get("issuance", {}).get("source_published")
     if sifma_file and not os.path.exists(sifma_file):
         sif_note = f"<b>SIFMA file not found: {H.escape(sifma_file)}</b>"
+    elif published:
+        age = (day - date.fromisoformat(published)).days
+        sif_note = f"SIFMA workbook published {published} ({age} days ago)"
+        if age > SIFMA_STALE_DAYS:
+            sif_note += " &mdash; <b>a newer release is probably out: download the latest workbook</b>"
     elif sifma_file and os.path.exists(sifma_file):
+        # older workbook layout without a 'Last Updated' cell: fall back to the file's date
         age = (day - date.fromtimestamp(os.path.getmtime(sifma_file))).days
         sif_note = f"SIFMA file dated {date.fromtimestamp(os.path.getmtime(sifma_file)).isoformat()} ({age} days old)"
-        if age > 40:
+        if age > SIFMA_STALE_DAYS:
             sif_note += " &mdash; <b>likely stale, download the new workbook</b>"
     lamp = lambda st: f'<span class="lamp" style="background:{_COL[st]}"></span>'
 
@@ -778,6 +830,10 @@ def print_summary(res: dict, load_error: str | None = None) -> None:
         if i.get("ytd_yoy") is not None:
             extra += f"   YTD HY issuance {i['ytd_yoy']:+.1%} y/y"
         print(extra)
+        if i.get("source_published"):
+            age = (today() - date.fromisoformat(i["source_published"])).days
+            stale = "  !! newer SIFMA release probably out" if age > SIFMA_STALE_DAYS else ""
+            print(f"   SIFMA workbook published {i['source_published']} ({age} days ago){stale}")
         if i["quiet_shutdown_flag"]:
             print("   !! QUIET SHUTDOWN: issuance drying up while spreads still look benign")
     print(f"   -> overall: {hy['overall']}\n")
