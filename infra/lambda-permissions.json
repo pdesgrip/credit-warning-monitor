@@ -1,0 +1,39 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FindSifmaUploads",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::credit-monitor-426919304451",
+      "Condition": { "StringLike": { "s3:prefix": "raw/sifma/*" } }
+    },
+    {
+      "Sid": "ReadSifmaUploads",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::credit-monitor-426919304451/raw/sifma/*"
+    },
+    {
+      "Sid": "WriteReportsAndSnapshots",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::credit-monitor-426919304451/reports/*",
+        "arn:aws:s3:::credit-monitor-426919304451/processed/*"
+      ]
+    },
+    {
+      "Sid": "ReadOwnParameters",
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": "arn:aws:ssm:eu-west-1:426919304451:parameter/credit-monitor/*"
+    },
+    {
+      "Sid": "WriteOwnLogs",
+      "Effect": "Allow",
+      "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+      "Resource": "arn:aws:logs:eu-west-1:426919304451:log-group:/aws/lambda/credit-monitor:*"
+    }
+  ]
+}

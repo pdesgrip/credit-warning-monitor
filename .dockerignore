@@ -1,0 +1,6 @@
+# Only the Dockerfile's COPY lines need files from this folder; keep the
+# build context small and keep local data and secrets out of the image.
+*
+!requirements-lambda.txt
+!credit_warning_monitor.py
+!lambda_handler.py

@@ -1,0 +1,7 @@
+# Packages baked into the Lambda container image (see Dockerfile).
+# boto3 is not listed: AWS's Lambda base image already includes it.
+pandas>=2.2
+requests>=2.28
+openpyxl>=3.1
+# time-zone data, so the report date is Amsterdam's and not UTC
+tzdata
