@@ -1,0 +1,14 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "InvokeTheMonitorOnly",
+      "Effect": "Allow",
+      "Action": "lambda:InvokeFunction",
+      "Resource": [
+        "arn:aws:lambda:eu-west-1:426919304451:function:credit-monitor",
+        "arn:aws:lambda:eu-west-1:426919304451:function:credit-monitor:*"
+      ]
+    }
+  ]
+}
