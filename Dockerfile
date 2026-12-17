@@ -15,7 +15,7 @@ FROM public.ecr.aws/lambda/python:3.13
 COPY requirements-lambda.txt ${LAMBDA_TASK_ROOT}/
 RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements-lambda.txt
 
-COPY credit_warning_monitor.py lambda_handler.py ${LAMBDA_TASK_ROOT}/
+COPY credit_warning_monitor.py lambda_handler.py history.py ${LAMBDA_TASK_ROOT}/
 
 # module.function that Lambda calls on each run
 CMD ["lambda_handler.handler"]

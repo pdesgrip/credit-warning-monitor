@@ -4,3 +4,4 @@
 !requirements-lambda.txt
 !credit_warning_monitor.py
 !lambda_handler.py
+!history.py

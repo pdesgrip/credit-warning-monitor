@@ -1,0 +1,10 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-athena-results",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "athena-results/" },
+      "Expiration": { "Days": 7 }
+    }
+  ]
+}

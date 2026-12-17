@@ -9,7 +9,8 @@ raw/sifma/ (S3 event notification). Each run:
      warm container, then cached),
   2. downloads the newest SIFMA workbook from s3://<bucket>/raw/sifma/,
   3. runs the same fetch -> compute -> report steps as a local run,
-  4. writes the HTML report and JSON snapshot back to the bucket.
+  4. writes the HTML report and JSON snapshot back to the bucket,
+  5. adds the day's row to the Parquet history that Athena queries.
 
 Settings (Lambda environment variables):
     MONITOR_S3_BUCKET  the project bucket (required)
@@ -19,8 +20,10 @@ Settings (Lambda environment variables):
 Everything printed goes to the function's CloudWatch log.
 """
 import os
+from datetime import date
 
 import credit_warning_monitor as m
+import history
 
 ENV_KEY_PARAM = "FRED_KEY_PARAM"
 SIFMA_PREFIX = "raw/sifma/"
@@ -99,6 +102,11 @@ def handler(event, context):
     page = m.render_html(res["sloos"], res["hy"], res["market"], res["composite"],
                          data["spread"], iss_series, sifma_path)
     keys = m.upload_to_s3(bucket, page, m.snapshot_json(res), res["date"])
+
+    # HISTORY: one Parquet row per market date, for Athena
+    row = history.make_row(res["hy"], res["market"], date.fromisoformat(res["date"]), "daily_run",
+                           sloos=res["sloos"], composite=res["composite"])
+    keys.append(history.upload(bucket, history.daily_key(row), [row]))
     for key in keys:
         print(f"uploaded: s3://{bucket}/{key}")
 

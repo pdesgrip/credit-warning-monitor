@@ -1,6 +1,8 @@
 pandas>=2.2
 requests>=2.28
 openpyxl>=3.1
+# Parquet files for the Athena history
+pyarrow>=15
 # time-zone data for the report date (Windows does not ship it)
 tzdata; sys_platform == "win32"
 # S3 upload. The [crt] extra lets boto3 use the sign-in from `aws login`.
