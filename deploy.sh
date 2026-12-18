@@ -39,6 +39,9 @@ docker build --platform linux/amd64 --provenance=false --sbom=false -t "$IMAGE" 
 
 echo "== push"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+# Docker keeps the login token as plain text in ~/.docker/config.json: remove it
+# as soon as the script ends, whether the push works or not.
+trap 'docker logout "$REGISTRY" >/dev/null 2>&1 || true' EXIT
 docker push "$IMAGE"
 
 echo "== deploy $STACK"
