@@ -3,17 +3,20 @@ lambda_handler.py
 -----------------
 AWS Lambda entry point for the credit warning monitor.
 
-Runs on the weekday schedule, and whenever a workbook is uploaded to
+Runs on the weekday schedule (event {"source": "schedule"}), and whenever a workbook is uploaded to
 raw/sifma/ (S3 event notification). Each run:
   1. reads the FRED API key from Systems Manager Parameter Store (once per
      warm container, then cached),
   2. downloads the newest SIFMA workbook from s3://<bucket>/raw/sifma/,
   3. runs the same fetch -> compute -> report steps as a local run,
   4. writes the HTML report and JSON snapshot back to the bucket,
-  5. adds the day's row to the Parquet history that Athena queries.
+  5. adds the day's row to the Parquet history that Athena queries,
+  6. emails through SNS when the rules in alerts.py say so.
 
 Settings (Lambda environment variables):
     MONITOR_S3_BUCKET  the project bucket (required)
+    ALERT_TOPIC_ARN    SNS topic for emails (optional; without it alerts are only logged)
+    REPORT_URL         public address of the report, put in the emails (optional)
     FRED_KEY_PARAM     Parameter Store name of the FRED API key (optional;
                        without it the keyless FRED CSV endpoint is used)
 
@@ -22,6 +25,7 @@ Everything printed goes to the function's CloudWatch log.
 import os
 from datetime import date
 
+import alerts
 import credit_warning_monitor as m
 import history
 
@@ -72,10 +76,13 @@ def download_latest_sifma(bucket: str) -> str | None:
 
 def describe_trigger(event) -> str:
     """One line for the log saying why this run happened."""
-    records = (event or {}).get("Records") or []
+    event = event or {}
+    if event.get("source") == "schedule":
+        return "weekday schedule"
+    records = event.get("Records") or []
     if records and records[0].get("eventSource") == "aws:s3":
         return f"upload of s3://{records[0]['s3']['bucket']['name']}/{records[0]['s3']['object']['key']}"
-    return "schedule or manual run"
+    return "manual run"
 
 
 def handler(event, context):
@@ -110,10 +117,14 @@ def handler(event, context):
     for key in keys:
         print(f"uploaded: s3://{bucket}/{key}")
 
+    # ALERTS: email on meaningful changes, plus the Friday summary
+    sent = alerts.process(bucket, row, res, scheduled=(event or {}).get("source") == "schedule")
+
     return {
         "date": res["date"],
         "composite": res["composite"],
         "legs": {"sloos": res["sloos"]["overall"], "hy": res["hy"]["overall"],
                  "cross_checks": res["market"]["overall"]},
         "uploaded": keys,
+        "emails": sent,
     }

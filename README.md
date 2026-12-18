@@ -118,12 +118,65 @@ They cover the mixed-row workbook parser, the issuance scoring and the quiet-shu
 - **The CCC index mixes performing and distressed bonds.** A few large names entering distress can move it more than broad repricing would.
 - **SLOOS is quarterly.** It is the slowest signal on the board and also the one with the most lead time.
 
+## Running on AWS
+
+The monitor also runs as a small serverless pipeline on AWS, defined in one [AWS SAM](https://docs.aws.amazon.com/serverless-application-model/) template (`template.yaml`) and deployed with `./deploy.sh`.
+
+```mermaid
+flowchart LR
+    S["EventBridge Scheduler<br/>weekdays 22:30 Amsterdam"] --> L
+    U["SIFMA workbook upload<br/>s3://.../raw/sifma/"] -- S3 event --> L
+    L["Lambda<br/>(Docker image from ECR)"] -- FRED key --> P["Parameter Store<br/>SecureString"]
+    L --> R["S3 reports/<br/>dated + latest.html"]
+    L --> H["S3 processed/history/<br/>Parquet, one row per market date"]
+    L -- "colour changes,<br/>Friday summary" --> N["SNS → email"]
+    R --> C["CloudFront<br/>public HTTPS report"]
+    H --> G["Glue Data Catalog"] --> A["Athena SQL<br/>10 MB scan cap"]
+```
+
+| Part | What it does |
+|---|---|
+| **Lambda (container image)** | Runs the same fetch → compute → report code as a local run (`lambda_handler.py`). Python 3.13 image built from AWS's Lambda base image, tagged with the git commit it came from. |
+| **EventBridge Scheduler** | Weekdays at 22:30 Amsterdam time, after the US close (prices from an unfinished session are ignored anyway). |
+| **S3 event trigger** | Uploading a new SIFMA workbook rebuilds the report within seconds. The release date is read from inside the workbook, so a stale file re-uploaded today is still flagged as stale. |
+| **History + Athena** | Each run adds a Parquet row (`history.py`). A Glue table and an Athena workgroup make it queryable with SQL; saved queries include a window-function "gaps and islands" search for every past warning episode. `backfill_history.py` rebuilt two years of market-based history with the same scoring code and no lookahead. Deliberately unpartitioned: the data is a few hundred KB and Athena bills a 10 MB minimum per query. |
+| **Alerts (SNS email)** | `alerts.py`: RED moves email at once; GREEN ↔ AMBER moves must hold for 3 runs (the backfill showed most CCC episodes were 1–3 day flickers); a weekly summary every Friday. Each email is recorded so a re-run never sends it twice. |
+| **Public report** | CloudFront serves only `reports/` over HTTPS through Origin Access Control; the bucket itself stays private. |
+
+**Security and cost controls:** a least-privilege IAM role per component (the function can read and write only its own S3 folders, its own parameter, its own log group and its own topic); the FRED API key lives in Parameter Store, never in code; HTTPS-only bucket policy; 30-day log retention; Athena query results deleted after 7 days; ECR keeps the 2 newest images; a $5/month AWS Budgets alert on the account; no NAT gateway, no always-on servers. The bucket is kept if the stack is deleted, so the history survives a rebuild.
+
+**Kept outside the template, on purpose:** the ECR repository (the image must exist before the function), the FRED key (CloudFormation can't create SecureString parameters, and a secret shouldn't pass through a template) and the account-level guardrails (budget alert, root MFA, admin user).
+
+### Deploying
+
+Prerequisites: an AWS account with the CLI signed in (`aws login`), Docker Desktop, an ECR repository named `credit-monitor`, and the FRED key stored as a SecureString at `/credit-monitor/fred-api-key`.
+
+```bash
+./deploy.sh prod you@example.com   # build, push, deploy the live stack (confirm the SNS email once)
+./deploy.sh test                   # a throwaway copy with the schedule off and no email
+aws cloudformation delete-stack --stack-name credit-monitor-test   # remove it again
+```
+
+After a new stack, run the saved query "0 - create daily_signals view" once in Athena (CloudFormation can't create Athena views).
+
+### Cost
+
+Designed to stay under $1 a month: Lambda, EventBridge Scheduler, SNS email and CloudFront traffic at this scale fall inside AWS's always-free allowances, leaving a few cents of S3 and ECR storage and Athena queries. *Measured monthly cost: to be added after the first full month on AWS (January 2027).*
+
 ## Project structure
 
 ```
 credit_warning_monitor.py   # fetchers, evaluators, HTML renderer, CLI
-run_monitor.bat             # Windows scheduler entry point
-tests/test_monitor.py       # offline unit tests
+lambda_handler.py           # AWS Lambda entry point
+history.py                  # Parquet history rows for Athena
+alerts.py                   # email rules and SNS sending
+backfill_history.py         # one-off rebuild of past history
+template.yaml               # AWS SAM template: the whole AWS stack
+deploy.sh                   # build, push and deploy
+Dockerfile                  # Lambda container image
+sql/                        # Athena view and saved queries
+run_monitor.bat             # Windows scheduler entry point (local runs)
+tests/                      # offline tests (no network, no AWS)
 docs/dashboard.png          # screenshot used above
 ```
 

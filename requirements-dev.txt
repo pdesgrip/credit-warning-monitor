@@ -1,2 +1,4 @@
 -r requirements.txt
 pytest>=8.0
+# reading template.yaml in tests
+pyyaml>=6

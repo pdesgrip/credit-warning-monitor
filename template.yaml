@@ -1,0 +1,398 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Credit warning monitor - serverless pipeline: a Lambda container image runs on a
+  weekday schedule and on SIFMA uploads, writes an HTML report (served publicly
+  through CloudFront) and a Parquet history (queried in Athena), and emails
+  alerts through SNS. Deploy with ./deploy.sh (see README); CloudFormation
+  expands the SAM resource types (AWS::Serverless::*) at deploy time.
+
+# Outside this stack, on purpose:
+#   - the ECR repository the image is pushed to (the image must exist before the
+#     stack can create the function), with its lifecycle rule;
+#   - the FRED API key in Parameter Store (CloudFormation can't create
+#     SecureString parameters, and the secret shouldn't pass through a template);
+#   - the account's $5 budget alert, root MFA and admin user (account guardrails
+#     that must outlive any one stack).
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: ECR image for the function, tagged with the git commit (set by deploy.sh)
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email address for alerts; empty means no subscription (e.g. a test stack)
+  ScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+  GlueDatabase:
+    Type: String
+    Default: credit_monitor
+    AllowedPattern: "[a-z0-9_]+"
+    Description: Glue Data Catalog database for the history table (one per stack)
+  FredKeyParameter:
+    Type: String
+    Default: /credit-monitor/fred-api-key
+    Description: Parameter Store name of the FRED API key (SecureString, created by hand)
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+
+  # --- Storage: one private bucket for raw inputs, reports, history and Athena output ---
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain          # deleting the stack never deletes the data
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-athena-results
+            Status: Enabled
+            Prefix: athena-results/
+            ExpirationInDays: 7
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudFrontReadsReportsOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "arn:aws:s3:::${DataBucket}/reports/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${ReportDistribution}"
+          - Sid: HttpsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${DataBucket}"
+              - !Sub "arn:aws:s3:::${DataBucket}/*"
+            Condition:
+              Bool: { aws:SecureTransport: "false" }
+
+  # --- Compute: the monitor itself ---
+  MonitorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}"
+      RetentionInDays: 30           # CloudWatch keeps logs forever (and bills for them) by default
+
+  MonitorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Least-privilege role for the credit monitor function
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListOwnFolders
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}"
+                Condition:
+                  StringLike:
+                    s3:prefix: ["raw/sifma/*", "processed/history/*", "processed/alerts/*"]
+              - Sid: ReadInputsHistoryAndAlertMarkers
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}/raw/sifma/*"
+                  - !Sub "arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}/processed/history/*"
+                  - !Sub "arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}/processed/alerts/*"
+              - Sid: WriteReportsAndProcessed
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}/reports/*"
+                  - !Sub "arn:aws:s3:::${AWS::StackName}-${AWS::AccountId}/processed/*"
+              - Sid: ReadFredKey
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${FredKeyParameter}"
+              - Sid: SendAlerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt MonitorLogGroup.Arn
+
+  MonitorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Description: Credit warning monitor (fetch, score, report, history, alerts)
+      PackageType: Image
+      ImageUri: !Ref ImageUri
+      Architectures: [x86_64]
+      MemorySize: 1024
+      Timeout: 300
+      Role: !GetAtt MonitorRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref MonitorLogGroup
+      Environment:
+        Variables:
+          MONITOR_S3_BUCKET: !Sub "${AWS::StackName}-${AWS::AccountId}"
+          FRED_KEY_PARAM: !Ref FredKeyParameter
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+          REPORT_URL: !Sub "https://${ReportDistribution.DomainName}/"
+      Events:
+        WeekdayEvenings:
+          Type: ScheduleV2        # EventBridge Scheduler; SAM creates a role that can invoke only this function
+          Properties:
+            ScheduleExpression: "cron(30 22 ? * MON-FRI *)"   # after the US close
+            ScheduleExpressionTimezone: Europe/Amsterdam
+            FlexibleTimeWindow: { Mode: "OFF" }
+            Input: '{"source": "schedule"}'
+            State: !Ref ScheduleState
+        SifmaUpload:
+          Type: S3                # SAM adds the bucket notification and the invoke permission
+          Properties:
+            Bucket: !Ref DataBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - { Name: prefix, Value: raw/sifma/ }
+                  - { Name: suffix, Value: .xlsx }
+
+  # --- Alerts ---
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Credit monitor
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email               # AWS emails a confirmation link first
+      Endpoint: !Ref AlertEmail
+
+  # --- Public report: CloudFront serves reports/ only; the bucket stays private ---
+  ReportOriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-reports"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  ReportDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AWS::StackName} public report"
+        DefaultRootObject: latest.html
+        PriceClass: PriceClass_100
+        HttpVersion: http2
+        Origins:
+          - Id: reports
+            # built from the name, not !GetAtt, to avoid a dependency loop through the S3 trigger
+            DomainName: !Sub "${AWS::StackName}-${AWS::AccountId}.s3.${AWS::Region}.amazonaws.com"
+            OriginPath: /reports
+            OriginAccessControlId: !GetAtt ReportOriginAccess.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: reports
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # AWS managed "CachingDisabled": latest.html is always current
+
+  # --- History: Glue Data Catalog table over the Parquet files, Athena workgroup, saved queries ---
+  HistoryDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref GlueDatabase
+        Description: Credit monitor history
+
+  HistoryTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref HistoryDatabase
+      TableInput:
+        Name: history_raw
+        Description: One row per market date and source (history.py writes these files)
+        TableType: EXTERNAL_TABLE
+        Parameters: { classification: parquet, EXTERNAL: "TRUE" }
+        StorageDescriptor:
+          Location: !Sub "s3://${AWS::StackName}-${AWS::AccountId}/processed/history/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:   # must match history.SCHEMA (checked by tests/test_template.py)
+            - { Name: market_date, Type: date }
+            - { Name: run_date, Type: date }
+            - { Name: source, Type: string }
+            - { Name: composite, Type: string }
+            - { Name: sloos_status, Type: string }
+            - { Name: sloos_ci_large_pct, Type: double }
+            - { Name: sloos_ci_small_pct, Type: double }
+            - { Name: sloos_cards_pct, Type: double }
+            - { Name: issuance_status, Type: string }
+            - { Name: issuance_as_of, Type: string }
+            - { Name: issuance_ratio, Type: double }
+            - { Name: issuance_recent_yoy, Type: double }
+            - { Name: quiet_shutdown, Type: boolean }
+            - { Name: hy_oas_pct, Type: double }
+            - { Name: hy_oas_pctl_3y, Type: double }
+            - { Name: hy_oas_chg_1m_bp, Type: double }
+            - { Name: hy_spread_benign, Type: boolean }
+            - { Name: ccc_oas_pct, Type: double }
+            - { Name: ccc_pctl_3y, Type: double }
+            - { Name: ccc_chg_1m_bp, Type: double }
+            - { Name: ccc_gap_vs_hy_pct, Type: double }
+            - { Name: ccc_gap_chg_1m_bp, Type: double }
+            - { Name: ccc_status, Type: string }
+            - { Name: hyg_lqd_chg_1m, Type: double }
+            - { Name: hyg_chg_1m, Type: double }
+            - { Name: hyg_lqd_status, Type: string }
+            - { Name: hyg_lqd_driver, Type: string }
+            - { Name: cross_checks_status, Type: string }
+
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Ref AWS::StackName
+      Description: Credit monitor history, 10 MB scan cap per query
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: false
+        BytesScannedCutoffPerQuery: 10485760
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${AWS::StackName}-${AWS::AccountId}/athena-results/"
+
+  # Saved queries (Athena console > Saved queries). Run the view one once after
+  # each new stack: CloudFormation can't create Athena views directly.
+  CreateViewQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 0 - create daily_signals view (run once)
+      Database: !Ref HistoryDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: !Sub |
+          -- One row per market date. A date can have both a backfilled row and a row
+          -- from the daily run; the daily run wins (it has all three legs), and for
+          -- repeated daily runs the most recent wins.
+          CREATE OR REPLACE VIEW ${GlueDatabase}.daily_signals AS
+          SELECT *
+          FROM (
+            SELECT h.*,
+                   ROW_NUMBER() OVER (
+                     PARTITION BY market_date
+                     ORDER BY CASE source WHEN 'daily_run' THEN 0 ELSE 1 END, run_date DESC
+                   ) AS row_rank
+            FROM ${GlueDatabase}.history_raw h
+          )
+          WHERE row_rank = 1;
+
+  HySpreadWarningQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 1 - HY spread warning dates
+      Database: !Ref HistoryDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: !Sub |
+          -- Every date the HY spread was no longer "benign" (at or above the median of
+          -- its own 3-year range), with the CCC check alongside for context.
+          SELECT market_date, hy_oas_pct, hy_oas_pctl_3y, hy_oas_chg_1m_bp, ccc_status
+          FROM ${GlueDatabase}.daily_signals
+          WHERE NOT hy_spread_benign
+          ORDER BY market_date DESC;
+
+  CccEpisodesQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 2 - CCC warning episodes
+      Database: !Ref HistoryDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: !Sub |
+          -- CCC warning episodes: each run of consecutive trading days at AMBER or RED,
+          -- with its start, end, length and peak spread. A classic "gaps and islands"
+          -- query: rows in the same episode share the same (row number - warning count).
+          WITH flagged AS (
+            SELECT market_date, ccc_oas_pct,
+                   ccc_status IN ('AMBER', 'RED') AS warning,
+                   ROW_NUMBER() OVER (ORDER BY market_date) AS n
+            FROM ${GlueDatabase}.daily_signals
+            WHERE ccc_status IS NOT NULL
+          ),
+          grouped AS (
+            SELECT *, n - ROW_NUMBER() OVER (PARTITION BY warning ORDER BY market_date) AS episode
+            FROM flagged
+          )
+          SELECT MIN(market_date) AS started,
+                 MAX(market_date) AS ended,
+                 COUNT(*)         AS trading_days,
+                 MAX(ccc_oas_pct) AS peak_ccc_oas_pct
+          FROM grouped
+          WHERE warning
+          GROUP BY episode
+          ORDER BY started DESC;
+
+  MonthlyMixQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 3 - monthly status mix
+      Database: !Ref HistoryDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: !Sub |
+          -- How many trading days each month the cross-checks spent at each colour.
+          SELECT date_trunc('month', market_date) AS month,
+                 COUNT_IF(cross_checks_status = 'GREEN') AS green_days,
+                 COUNT_IF(cross_checks_status = 'AMBER') AS amber_days,
+                 COUNT_IF(cross_checks_status = 'RED')   AS red_days
+          FROM ${GlueDatabase}.daily_signals
+          GROUP BY 1
+          ORDER BY 1 DESC;
+
+Outputs:
+  ReportUrl:
+    Description: Public report (latest)
+    Value: !Sub "https://${ReportDistribution.DomainName}/"
+  BucketName:
+    Value: !Ref DataBucket
+  FunctionName:
+    Value: !Ref MonitorFunction
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  AthenaWorkGroup:
+    Value: !Ref AthenaWorkGroup

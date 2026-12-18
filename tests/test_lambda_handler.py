@@ -84,6 +84,7 @@ def aws(monkeypatch, tmp_path):
     monkeypatch.setenv(m.ENV_FRED_KEY, "placeholder")
     monkeypatch.delenv(m.ENV_FRED_KEY)
     monkeypatch.setattr(m, "fetch_market_data", _market_data)
+    monkeypatch.setattr(h.alerts, "process", lambda *a, **k: [])   # tested in test_alerts.py
     return ssm, s3
 
 
@@ -147,4 +148,5 @@ def test_log_says_what_triggered_the_run():
                            "s3": {"bucket": {"name": BUCKET},
                                   "object": {"key": "raw/sifma/US-Corporate-Bonds-Statistics-SIFMA.xlsx"}}}]}
     assert h.describe_trigger(upload) == f"upload of s3://{BUCKET}/raw/sifma/US-Corporate-Bonds-Statistics-SIFMA.xlsx"
-    assert h.describe_trigger({}) == "schedule or manual run"
+    assert h.describe_trigger({"source": "schedule"}) == "weekday schedule"
+    assert h.describe_trigger({}) == "manual run"
