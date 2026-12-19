@@ -162,6 +162,14 @@ def test_weekly_summary_only_on_scheduled_friday_runs(aws, monkeypatch):
     assert sent == ["Credit monitor weekly summary: AMBER (week to 2026-12-18)"]
 
 
+def test_test_email_is_labelled_and_always_sent(aws):
+    s3, sns, d0 = aws
+    subject = alerts.send_test(_full_row(d0, G), _res(G, "2026-12-19"))
+    assert subject == "[TEST] Credit monitor email check (2026-12-19)"
+    assert sns.sent[0][1].startswith("This is a test email")
+    assert "https://example.cloudfront.net/" in sns.sent[0][1]
+
+
 def test_without_a_topic_nothing_is_sent_or_recorded(aws, monkeypatch):
     s3, sns, d0 = aws
     monkeypatch.delenv(alerts.ENV_TOPIC)

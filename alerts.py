@@ -138,6 +138,22 @@ def previous_rows(bucket: str, market_date, n: int = CONFIRM_RUNS) -> list[dict]
     return [by_date[d] for d in sorted(by_date)][-n:]
 
 
+def send_test(row: dict, res: dict) -> str | None:
+    """A clearly labelled test email, to prove the SNS subscription works.
+    Triggered by invoking the function with {"source": "test-email"}."""
+    import boto3
+    topic = os.environ.get(ENV_TOPIC)
+    subject, message = compose("weekly", [], row, res, os.environ.get(ENV_REPORT_URL))
+    subject = f"[TEST] Credit monitor email check ({res['date']})"
+    message = "This is a test email, sent on request. No alert rule fired.\n\n" + message
+    if not topic:
+        print(f"would email (no topic set): {subject}")
+        return None
+    boto3.client("sns").publish(TopicArn=topic, Subject=subject, Message=message)
+    print(f"emailed: {subject}")
+    return subject
+
+
 def _already_sent(s3, bucket: str, key: str) -> bool:
     try:
         s3.head_object(Bucket=bucket, Key=key)

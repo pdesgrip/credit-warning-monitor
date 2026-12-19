@@ -3,7 +3,8 @@ lambda_handler.py
 -----------------
 AWS Lambda entry point for the credit warning monitor.
 
-Runs on the weekday schedule (event {"source": "schedule"}), and whenever a workbook is uploaded to
+Runs on the weekday schedule (event {"source": "schedule"}), on request with
+{"source": "test-email"} to check that alert emails arrive, and whenever a workbook is uploaded to
 raw/sifma/ (S3 event notification). Each run:
   1. reads the FRED API key from Systems Manager Parameter Store (once per
      warm container, then cached),
@@ -79,6 +80,8 @@ def describe_trigger(event) -> str:
     event = event or {}
     if event.get("source") == "schedule":
         return "weekday schedule"
+    if event.get("source") == "test-email":
+        return "manual run with a test email"
     records = event.get("Records") or []
     if records and records[0].get("eventSource") == "aws:s3":
         return f"upload of s3://{records[0]['s3']['bucket']['name']}/{records[0]['s3']['object']['key']}"
@@ -119,6 +122,9 @@ def handler(event, context):
 
     # ALERTS: email on meaningful changes, plus the Friday summary
     sent = alerts.process(bucket, row, res, scheduled=(event or {}).get("source") == "schedule")
+    if (event or {}).get("source") == "test-email":
+        test = alerts.send_test(row, res)
+        sent += [test] if test else []
 
     return {
         "date": res["date"],

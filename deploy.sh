@@ -38,10 +38,16 @@ echo "== build $IMAGE"
 docker build --platform linux/amd64 --provenance=false --sbom=false -t "$IMAGE" .
 
 echo "== push"
+# Log in with a throwaway Docker config folder. The ECR token is too long for
+# Windows Credential Manager ("The stub received bad data"), and Docker Desktop
+# keeps switching ~/.docker/config.json back to it; this way the token never
+# goes there, and the folder is deleted when the script ends, however it ends.
+export DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+LOGIN_DIR="$(mktemp -d)"
+trap 'rm -rf "$LOGIN_DIR"' EXIT
+echo '{}' > "$LOGIN_DIR/config.json"
+export DOCKER_CONFIG="$(cygpath -w "$LOGIN_DIR" 2>/dev/null || echo "$LOGIN_DIR")"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
-# Docker keeps the login token as plain text in ~/.docker/config.json: remove it
-# as soon as the script ends, whether the push works or not.
-trap 'docker logout "$REGISTRY" >/dev/null 2>&1 || true' EXIT
 docker push "$IMAGE"
 
 echo "== deploy $STACK"

@@ -149,4 +149,5 @@ def test_log_says_what_triggered_the_run():
                                   "object": {"key": "raw/sifma/US-Corporate-Bonds-Statistics-SIFMA.xlsx"}}}]}
     assert h.describe_trigger(upload) == f"upload of s3://{BUCKET}/raw/sifma/US-Corporate-Bonds-Statistics-SIFMA.xlsx"
     assert h.describe_trigger({"source": "schedule"}) == "weekday schedule"
+    assert h.describe_trigger({"source": "test-email"}) == "manual run with a test email"
     assert h.describe_trigger({}) == "manual run"
