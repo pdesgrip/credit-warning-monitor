@@ -57,5 +57,27 @@ aws cloudformation deploy --region "$REGION" --stack-name "$STACK" \
   --no-fail-on-empty-changeset \
   --parameter-overrides "ImageUri=$IMAGE" "AlertEmail=$EMAIL" "ScheduleState=$SCHEDULE" "GlueDatabase=$DATABASE"
 
+echo "== create the daily_signals view"
+# CloudFormation has no resource type for an Athena view, so the deploy runs
+# sql/03 itself. CREATE OR REPLACE makes this safe to repeat on every deploy.
+# The file names the prod database; swap in this stack's one, drop comment lines and the final ";".
+VIEW_SQL="$(sed -e '/^--/d' -e 's/;[[:space:]]*$//' -e "s/credit_monitor\./$DATABASE./g" sql/03_create_daily_signals_view.sql)"
+QUERY_ID=$(aws athena start-query-execution --region "$REGION" --work-group "$STACK" \
+  --query-string "$VIEW_SQL" --query QueryExecutionId --output text)
+STATE=QUEUED
+for _ in $(seq 1 30); do
+  STATE=$(aws athena get-query-execution --region "$REGION" --query-execution-id "$QUERY_ID" \
+    --query QueryExecution.Status.State --output text)
+  case "$STATE" in SUCCEEDED|FAILED|CANCELLED) break ;; esac
+  sleep 2
+done
+if [ "$STATE" != SUCCEEDED ]; then
+  echo "view not created ($STATE):" >&2
+  aws athena get-query-execution --region "$REGION" --query-execution-id "$QUERY_ID" \
+    --query QueryExecution.Status.StateChangeReason --output text >&2
+  exit 1
+fi
+echo "view $DATABASE.daily_signals is up to date"
+
 aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" \
   --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" --output table
